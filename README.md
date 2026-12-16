@@ -14,11 +14,12 @@ The script provides intelligent update detection, automated downloads, and libra
 
 ## Overview
 
-The script interfaces with the Kiwix library catalog to identify available updates, compares them against local collections, and selectively downloads newer versions. It handles the complexities of ZIM file versioning and naming conventions that have evolved over time, ensuring compatibility across different content types and publishers.
+The script reads both Kiwix library catalogs (the main library and the community library) to identify available updates, compares them against local collections, and selectively downloads newer versions. It handles the complexities of ZIM file versioning and naming conventions that have evolved over time, ensuring compatibility across different content types and publishers.
 
 Key capabilities:
 
 - **Differential updates**: only ZIMs with a newer or larger catalog version are downloaded.
+- **Main and community libraries**: books from the Kiwix [community library](#community-library) are updated too; the main library takes precedence.
 - **Verified downloads**: every file is checked against the SHA-256 hash in the Kiwix metalink before it replaces anything.
 - **Multi-connection transfers** via aria2c, with automatic retries and bandwidth limits.
 - **Library synchronization** with `library_zim.xml`, without touching entries for ZIMs kept elsewhere.
@@ -206,13 +207,32 @@ sudo ./kiwix-update.sh smart-update -m:2M -p:3
 
 ### Update Logic
 
-The script fetches the current Kiwix library catalog and performs content analysis against local files. It accounts for publisher naming convention changes and handles version transitions intelligently.
+The script fetches the current Kiwix catalogs (the main library and the community library; see [Community library](#community-library)) and performs content analysis against local files. It accounts for publisher naming convention changes and handles version transitions intelligently.
 
 File matching includes special handling for:
 - Legacy naming schemes (e.g., `_maxi` suffix variations)
 - Publisher reorganizations (TED content restructuring)
 - Date-versioned releases
 - Content type migrations
+
+### Community library
+
+The script reads two Kiwix catalogs: the main library (`opds.library.kiwix.org`) and the community library (`opds.community.library.kiwix.org`). There is no setting to turn either on or off. Only books already in your ZIM directory are updated; nothing new is downloaded. If you have no community books, the main differences are one small extra request per catalog fetch and a few extra log lines; a main-library title you have can still be taken over by a community book if the main library withdraws it (see the trust rules below). Books matched to the community library are marked `[community]` in the Details column of the analysis table (whatever their status), and community updates are marked in the "Updating …" log line.
+
+**Assumptions**
+- Community books are served from the same Kiwix download servers as main ones, under `/zim/community/`, and carry the same SHA-256 checksums. The script relies on that path to label a book as community, and ignores any community catalog entry that points anywhere else.
+- A book is identified by its file name without the version date, as for the main library. Community file names must be plain `[A-Za-z0-9._-]` names ending in `.zim`; other entries are ignored.
+- The community library is moderated less strictly than the main library. Integrity checks are the same, but whether the content is suitable is up to you.
+
+**Limitations and trust rules**
+- **The main library wins.** If both catalogs list a book with the same name, the main library's copy is used, even when the community copy is newer. A book promoted from the community to the main library switches to the main copy at its next update. When the catalog is refreshed, the run log lists every title found in both libraries at INFO ("N title(s) in both libraries; using the main library's copy: …"), whether or not you have it.
+- **Renamed and Wiktionary titles are main-library only.** Titles the script follows through a rename (for example TED-Ed, wikiHow, renamed Stack Exchange sites) and Wiktionary titles (which can fall back to the text-only edition) are never matched against the community library, not even under the old name.
+- **Withdrawn main titles can be claimed by a community book.** The script does not record which library a local file came from. If the main library stops listing a title you have, and the community library lists a book with exactly the same name, that community book becomes its update source and replaces your copy (after the usual SHA-256 check). Check the `[community]` label before confirming an update if this matters to you.
+- **The community catalog is optional.** If it can't be fetched or fails a check, the run logs one warning and carries on with the main library only; community books are not checked that run. The "match nothing in the Kiwix catalog" warning at the end of the analysis then says the community library was unavailable.
+- The catalog is cached for an hour. A run within an hour of a community outage reuses the main-only cache: community books are skipped, and the "match nothing" warning does not mention the outage.
+- An empty community catalog is treated as genuinely empty, not as an outage; the run log says so at INFO.
+- Community catalog entries with an unexpected file name or download location are ignored, and the run log gives their count at INFO.
+- The community catalog fetch is limited to 20 seconds and 2 MiB.
 
 ### Service Integration
 
@@ -236,13 +256,15 @@ If a run is interrupted (SIGTERM, Ctrl-C, SIGHUP) after it stopped `kiwix-serve`
 | `1` | Failure: a download or library operation failed (with or without `-c`), a run is already in progress, or a pre-flight check refused to start |
 | `129` / `130` / `143` | Interrupted by SIGHUP / SIGINT (Ctrl-C) / SIGTERM; kiwix-serve is restarted first if the run had stopped it |
 
+An unavailable community catalog does not change the exit code: the run warns and continues with the main library. An unavailable main catalog fails the run (`1`).
+
 A missing or empty (0-byte) library file is initialised as a valid empty `<library>` on the next library update. If `kiwix-serve` reports that it cannot read the library (earlier versions of this script could leave a 0-byte file on a fresh install), run `update-library`.
 
 ### Download Management
 
 Uses aria2c for multi-connection downloads with automatic retry logic. Each download is verified against the **SHA-256 hash published in the Kiwix `.meta4` metalink** before it replaces an existing file; a mismatch (or, by default, a missing hash) blocks the install.
 
-The catalog and metalink metadata are always fetched over **HTTPS from the `kiwix.org` domain** (the catalog uses the OPDS v2 endpoint `catalog/v2/entries`; the `.meta4` is served directly by the load balancer), so the hash is authoritative. The bulk `.zim` transfer itself is delivered via `lb.download.kiwix.org`, which redirects to a **rotating pool of mirrors** — some of which are HTTP-only. Because the SHA-256 hash is the integrity control, an HTTP mirror hop is permitted **on the default path** (a tampered mirror is caught after download). If you would rather refuse HTTP mirrors outright, pass `--https-only` (downloads may then fail on HTTP-mirror days). When `--allow-unverified` drops the hash gate, transport is automatically forced HTTPS-only regardless — without a hash, transport is the only remaining control. Temporary files are isolated to prevent corruption of active collections.
+The catalog and metalink metadata are always fetched over **HTTPS from the `kiwix.org` domain** (the catalog uses the OPDS v2 endpoint `catalog/v2/entries`; the `.meta4` is served directly by the load balancer), so the hash is authoritative. The community catalog is fetched under the same rules (HTTPS, `kiwix.org` only, no redirects), and its downloads are checked against the SHA-256 the same way. The bulk `.zim` transfer itself is delivered via `lb.download.kiwix.org`, which redirects to a **rotating pool of mirrors** — some of which are HTTP-only. Because the SHA-256 hash is the integrity control, an HTTP mirror hop is permitted **on the default path** (a tampered mirror is caught after download). If you would rather refuse HTTP mirrors outright, pass `--https-only` (downloads may then fail on HTTP-mirror days). When `--allow-unverified` drops the hash gate, transport is automatically forced HTTPS-only regardless — without a hash, transport is the only remaining control. Temporary files are isolated to prevent corruption of active collections.
 
 ### Resuming Interrupted Downloads
 
@@ -290,6 +312,15 @@ On unstable connections, reduce parallel connections (`-p:2`) and/or cap bandwid
 
 **Disk space limitations:**
 Pre-flight space checking refuses a download that cannot fit (bytes already on disk in a resumable partial count as done). Partials also hold space until they finish, are pruned (see Resuming Interrupted Downloads), or `clean` discards them; a partial of a version the catalog has since replaced can never resume, so when space is short such partials are discarded automatically before the space check refuses. Ensure adequate free space for largest expected files (Wikipedia collections can exceed 100GB).
+
+**"Community catalog … — community books not checked this run":**
+The community library's catalog could not be fetched or failed a check (the message says which). The run carried on with the main library only, so books from the community library were not checked this time. They are checked again at the next catalog refresh (the catalog is cached for an hour, so a run within that hour still skips them). Nothing needs to be done unless it keeps happening. See [Community library](#community-library).
+
+**"N local ZIM(s) match nothing in the Kiwix catalog":**
+Neither catalog lists these files any more: the title was renamed or withdrawn upstream, so it will not be updated. A rename can be followed by adding it to the script's rename table. If the message ends with "(community library unavailable this run — some of these may be community books)", some of these may simply be community books that could not be checked this time.
+
+**"Ignored N community catalog entr(y/ies) with an unexpected file name or download location" (INFO):**
+The community catalog listed entries whose file name is not a plain `[A-Za-z0-9._-]` name ending in `.zim`, or whose download location is outside `/zim/community/`. They are skipped by design; see the trust rules under [Community library](#community-library).
 
 **Service restart failures:**
 Manual service management may be required if automatic restart fails:
@@ -348,14 +379,15 @@ Failures still show up in the exit code even though output is discarded.
 ├── .kiwix_update_criteria       # Update criteria passed to a -b run
 ├── .kiwix_run.lock              # Run lock (one run at a time)
 ├── .kiwix_was_running           # Root mode: kiwix-serve was stopped by this run (restart marker)
-└── .kiwix_library_cache         # Cached catalog data
+├── .kiwix_library_cache         # Cached catalog data (main + community; refetched by a run once it is an hour old)
+└── .kiwix_library_cache.*       # Transient temp files while the catalogs are fetched (removed by the run or by clean)
 ```
 
 ## Technical Notes
 
 - Requires bash 4.4+ (namerefs, `mapfile -d`), GNU coreutils (`realpath -m -s`) and `flock`/`setsid` (util-linux)
 - Tested on Debian/Ubuntu systems (Raspberry Pi OS, Ubuntu Server)
-- Library and catalog parsing use bash regex, grep, and awk for compatibility (OPDS v2 catalog: `catalog/v2/entries`)
+- Library and catalog parsing use bash regex, grep, and awk for compatibility (OPDS v2 catalogs: `catalog/v2/entries` on `opds.library.kiwix.org` and `opds.community.library.kiwix.org`)
 - Library entries are matched by full path, resolved the way kiwix does (relative to the library file's directory, without following symlinks), so ZIMs you keep outside `WORK_DIR` stay in the library. Identical copies of one ZIM share a single library entry, because kiwix keys books by their UUID.
 - Download integrity verified via SHA-256 from the Kiwix metalink (metadata is HTTPS-only from kiwix.org; the hash gates the bulk transfer, so rotating HTTP mirrors are permitted by default — override with `--https-only`)
 - Atomic (intra-filesystem) rename on install prevents corruption during updates

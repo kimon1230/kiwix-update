@@ -20,6 +20,8 @@ CRITERIA_FILE="${WORK_DIR}/.kiwix_update_criteria"
 LOCK_FILE="${WORK_DIR}/.kiwix_run.lock"
 LIBRARY_CACHE="${WORK_DIR}/.kiwix_library_cache"
 KIWIX_LIBRARY_API="https://opds.library.kiwix.org/catalog/v2/entries?count=-1"
+# Community library: optional, same feed format; its files live under /zim/community/.
+KIWIX_COMMUNITY_API="https://opds.community.library.kiwix.org/catalog/v2/entries?count=-1"
 # Version tag of a Kiwix file name: _YYYY-MM, plus one lowercase letter for a
 # same-month rebuild (_2026-09b). Compares correctly as a string. Use UNQUOTED on
 # the right of =~ (quoted, it would match literally).
@@ -77,6 +79,9 @@ declare -g LIB_TEMP=""
 # Set by the callers of update_kiwix_library, so no return path inside it has
 # to clear it.
 declare -g LIB_BUSY=false
+# False when this run's community catalog fetch failed (set by fetch_library_data;
+# a cache hit leaves it true). Only colours the unmatched-files WARN.
+declare -g COMMUNITY_OK=true
 
 # Commands checked at preflight so a run fails fast rather than mid-operation.
 # Listed: the core externals (aria2c, kiwix-manage, curl) plus tools whose
@@ -443,33 +448,50 @@ update_kiwix_library() {
 }
 
 
-fetch_library_data() {
-    local cache_age=3600  # Cache for 1 hour
-    
-    # Check if cache exists and is recent
-    if [ -f "$LIBRARY_CACHE" ]; then
-        local cache_time=$(stat -c%Y "$LIBRARY_CACHE")
-        local current_time=$(date +%s)
-        if [ $((current_time - cache_time)) -lt $cache_age ]; then
-            if [ -s "$LIBRARY_CACHE" ]; then
-                log "DEBUG" "Using cached library data"
-                return 0
-            fi
-            rm -f "$LIBRARY_CACHE"   # empty/corrupt cache — fall through to refetch
-        fi
+# _fetch_feed URL LABEL OUT MAX_TIME MAX_BYTES LEVEL
+# Fetches one OPDS v2 catalog, writes its parsed records to OUT, then runs the
+# feed's own truncation guards. OUT belongs to the caller: it is never removed
+# here, and is only valid when this returns 0. LABEL is "main" or "community";
+# failures are logged at LEVEL. The main feed keeps its long-standing messages; a
+# community failure is a single line that also says what was skipped. An empty
+# community feed (<totalResults>0, no entries) is valid. Returns 0 or 1, and
+# always removes the raw download.
+_fetch_feed() {
+    local url="$1" label="$2" out="$3" max_time="$4" max_bytes="$5" level="$6"
+    local prefix="Catalog" suffix=""
+    if [ "$label" = community ]; then
+        prefix="Community catalog"
+        suffix=" — community books not checked this run"
     fi
-    
-    log "INFO" "Fetching latest library data from Kiwix..."
-    
-    # Get the root catalog with basic error handling
+
+    local raw
+    if ! raw=$(mktemp "${LIBRARY_CACHE}.XXXXXX"); then
+        log "$level" "${prefix} temp file could not be created${suffix}"
+        return 1
+    fi
+    # awk takes a name=value operand as an assignment, not a file: anchor a
+    # relative path (a relative WORK_DIR such as "a=b") with ./
+    [[ "$raw" == /* ]] || raw="./$raw"
+
     # -L with --max-redirs 0: any redirect is a hard error (curl 47). Without -L a
     # 3xx is not an error under --fail and its body would be cached as the catalog.
-    if curl -sL --max-redirs 0 --proto '=https' --proto-redir '=https' --connect-timeout "$TIMEOUT" --max-time 60 --max-filesize 209715200 --fail "$KIWIX_LIBRARY_API" -o "${LIBRARY_CACHE}.tmp"; then
-        # Parse the ATOM feed
-        awk '
+    local curl_rc=0
+    curl -sL --max-redirs 0 --proto '=https' --proto-redir '=https' --connect-timeout "$TIMEOUT" --max-time "$max_time" --max-filesize "$max_bytes" --fail "$url" -o "$raw" || curl_rc=$?
+    if [ "$curl_rc" -ne 0 ]; then
+        if [ "$label" = community ]; then
+            log "$level" "${prefix} fetch failed (curl exit ${curl_rc})${suffix}"
+        else
+            log "$level" "Failed to fetch library data"
+        fi
+        rm -f "$raw"
+        return 1
+    fi
+
+    # Parse the ATOM feed
+    if ! awk '
             length($0) > 100000 { next }   # skip absurdly long lines (DoS guard)
             /<entry>/ { in_entry=1; publisher=""; link=""; size=""; articles=""; articles_seen=0; }
-            /<\/entry>/ { 
+            /<\/entry>/ {
                 if (link != "") {
                     # The v2 acquisition href is already the absolute
                     # .zim.meta4 URL (on lb.download.kiwix.org). Drop only the
@@ -490,11 +512,11 @@ fetch_library_data() {
                     if (articles !~ /^[0-9]+$/) articles = "";
                     print publisher "|" filename "|" path "|" size "|" articles
                 }
-                in_entry=0; 
+                in_entry=0;
             }
             in_entry && /<publisher>/ {
                 getline;
-                if (/<name>/) {
+                if (length($0) <= 100000 && /<name>/) {   # same long-line guard as above
                     gsub(/.*<name>/, "", $0);
                     gsub(/<\/name>.*/, "", $0);
                     publisher=$0;
@@ -517,67 +539,189 @@ fetch_library_data() {
                     size=substr($0, RSTART+8, RLENGTH-9);
                 }
             }
-        ' "${LIBRARY_CACHE}.tmp" > "$LIBRARY_CACHE"
-        
-        # Capture the feed's advertised total before removing the raw response.
-        # The tag is un-namespaced <totalResults> on the live feed; tolerate an
-        # opensearch: prefix defensively.
-        local total_results
-        total_results=$(grep -oiE '<(opensearch:)?totalResults>[0-9]+' "${LIBRARY_CACHE}.tmp" \
-            | grep -oE '[0-9]+' | head -n1)
-
-        # Count the RAW <entry> elements in the feed BEFORE removing the raw
-        # response — this is the honest truncation signal. entry_count below counts
-        # only OPEN-ACCESS entries (the awk emits a line only when an open-access
-        # acquisition link is present), so a complete feed with some non-open entries
-        # has entry_count < total_results and would falsely trip the guard. One
-        # <entry> per line is the feed shape the awk already relies on (open/close
-        # tags on separate lines), so grep -c is exact here. `|| true`: grep -c exits
-        # 1 on zero matches, which would abort under set -e (masked today only by the
-        # sole `if ! fetch_library_data` caller); raw_entries=0 then feeds the
-        # zero-parsed guard below rather than trapping.
-        local raw_entries
-        raw_entries=$(grep -c '<entry>' "${LIBRARY_CACHE}.tmp" || true)
-
-        rm -f "${LIBRARY_CACHE}.tmp"
-
-        # The awk emits one line per OPEN-ACCESS entry, so 0 lines means the parser
-        # broke (feed format changed) — checked independently of the truncation guard.
-        local entry_count
-        entry_count=$(wc -l < "$LIBRARY_CACHE")
-        if [ "$entry_count" -eq 0 ]; then
-            log "ERROR" "Catalog parse produced 0 entries — feed format may have changed"
-            rm -f "$LIBRARY_CACHE"
-            return 1
-        fi
-
-        # Truncation guard: validate <totalResults> is a positive integer and
-        # cross-check it against the RAW <entry> count in the feed (raw_entries),
-        # NOT the open-access-only parsed count. A future silent cap on count=-1
-        # would return >0 but far-fewer entries, and without this the zero-entry
-        # guard would not trip — nearly every local file would be silently marked
-        # "no match". Fail loud (fail-closed) rather than drop updates or let an
-        # empty operand disable the check.
-        # Bound the digit count too: a hostile feed could otherwise supply a
-        # 20+-digit value that overflows the 64-bit `* 99` arithmetic below and
-        # silently disables the truncation cross-check. 9 digits (<1e9) is far
-        # above any real catalog (~3602) yet safe from overflow.
-        if ! [[ "$total_results" =~ ^[0-9]+$ ]] || [ "${#total_results}" -gt 9 ] || [ "$total_results" -le 0 ]; then
-            log "ERROR" "Catalog <totalResults> missing or unparseable — feed format may have changed"
-            rm -f "$LIBRARY_CACHE"
-            return 1
-        fi
-        if [ $(( raw_entries * 100 )) -lt $(( total_results * 99 )) ]; then
-            log "ERROR" "Catalog truncated: feed carried ${raw_entries} of ${total_results} entries — Kiwix may have capped count=-1 (pagination needed)"
-            rm -f "$LIBRARY_CACHE"
-            return 1
-        fi
-        log "INFO" "Library data updated - found ${entry_count} entries"
-        return 0
-    else
-        log "ERROR" "Failed to fetch library data"
+        ' "$raw" > "$out"; then
+        log "$level" "${prefix} could not be parsed or saved${suffix}"
+        rm -f "$raw"
         return 1
     fi
+
+    # Capture the feed's advertised total before removing the raw response.
+    # The tag is un-namespaced <totalResults> on the live feed; tolerate an
+    # opensearch: prefix defensively.
+    local total_results
+    total_results=$(grep -oiE '<(opensearch:)?totalResults>[0-9]+' "$raw" \
+        | grep -oE '[0-9]+' | head -n1)
+
+    # Count the RAW <entry> elements in the feed BEFORE removing the raw
+    # response — this is the honest truncation signal. entry_count below counts
+    # only OPEN-ACCESS entries (the awk emits a line only when an open-access
+    # acquisition link is present), so a complete feed with some non-open entries
+    # has entry_count < total_results and would falsely trip the guard. One
+    # <entry> per line is the feed shape the awk already relies on (open/close
+    # tags on separate lines), so grep -c is exact here. `|| true`: grep -c exits
+    # 1 on zero matches, which would abort under set -e; raw_entries=0 then feeds
+    # the zero-parsed guard below rather than trapping.
+    local raw_entries
+    raw_entries=$(grep -c '<entry>' "$raw" || true)
+
+    rm -f "$raw"
+
+    # An empty community library is a genuine result, not an outage. Checked
+    # before the zero-parsed guard, which would otherwise reject it.
+    if [ "$label" = community ] && [[ "$total_results" =~ ^0+$ ]] && [ "$raw_entries" -eq 0 ]; then
+        log "INFO" "The community library catalog is empty — no community books to check"
+        return 0
+    fi
+
+    # The awk emits one line per OPEN-ACCESS entry, so 0 lines means the parser
+    # broke (feed format changed) — checked independently of the truncation guard.
+    local entry_count
+    entry_count=$(wc -l < "$out")
+    if [ "$entry_count" -eq 0 ]; then
+        log "$level" "${prefix} parse produced 0 entries — feed format may have changed${suffix}"
+        return 1
+    fi
+
+    # Truncation guard, per feed: validate <totalResults> is a positive integer
+    # and cross-check it against the RAW <entry> count in the feed (raw_entries),
+    # NOT the open-access-only parsed count. A future silent cap on count=-1
+    # would return >0 but far-fewer entries, and without this the zero-entry
+    # guard would not trip — nearly every local file would be silently marked
+    # "no match". Fail loud (fail-closed) rather than drop updates or let an
+    # empty operand disable the check. Per feed, because a small feed dropping
+    # out entirely would hide inside a big feed's 1% tolerance.
+    # Bound the digit count too: a hostile feed could otherwise supply a
+    # 20+-digit value that overflows the 64-bit `* 99` arithmetic below and
+    # silently disables the truncation cross-check. 9 digits (<1e9) is far
+    # above any real catalog (~3602) yet safe from overflow.
+    if ! [[ "$total_results" =~ ^[0-9]+$ ]] || [ "${#total_results}" -gt 9 ] || [ "$total_results" -le 0 ]; then
+        log "$level" "${prefix} <totalResults> missing or unparseable — feed format may have changed${suffix}"
+        return 1
+    fi
+    if [ $(( raw_entries * 100 )) -lt $(( total_results * 99 )) ]; then
+        log "$level" "${prefix} truncated: feed carried ${raw_entries} of ${total_results} entries — Kiwix may have capped count=-1 (pagination needed)${suffix}"
+        return 1
+    fi
+    return 0
+}
+
+# A catalog URL served from the community library's download path. Used only on
+# URLs that have already passed analyze_updates' host pin.
+_is_community_url() {
+    [[ "$1" =~ ^https://[^/]+/zim/community/ ]]
+}
+
+fetch_library_data() {
+    local cache_age=3600  # Cache for 1 hour
+    COMMUNITY_OK=true
+
+    # Check if cache exists and is recent
+    if [ -f "$LIBRARY_CACHE" ]; then
+        local cache_time=$(stat -c%Y "$LIBRARY_CACHE")
+        local current_time=$(date +%s)
+        if [ $((current_time - cache_time)) -lt $cache_age ]; then
+            if [ -s "$LIBRARY_CACHE" ]; then
+                log "DEBUG" "Using cached library data"
+                return 0
+            fi
+            rm -f "$LIBRARY_CACHE"   # empty/corrupt cache — fall through to refetch
+        fi
+    fi
+    
+    log "INFO" "Fetching latest library data from Kiwix..."
+
+    # Every temp file is this run's own, next to the cache, and removed on every
+    # return path (clean_state's "${LIBRARY_CACHE}".* glob catches a killed run's).
+    # Errexit is suspended here (the only caller is `if !`), so each step is
+    # checked; on any failure the previous cache is left untouched.
+    local -a tmps=()
+    local t i
+    for i in 1 2 3 4; do
+        if ! t=$(mktemp "${LIBRARY_CACHE}.XXXXXX"); then
+            log "ERROR" "Failed to fetch library data: cannot create a temp file next to ${LIBRARY_CACHE}"
+            rm -f "${tmps[@]}"
+            return 1
+        fi
+        [[ "$t" == /* ]] || t="./$t"   # awk operand safety, as in _fetch_feed
+        tmps+=("$t")
+    done
+    local main_out="${tmps[0]}" comm_out="${tmps[1]}" merged="${tmps[2]}" stats="${tmps[3]}"
+
+    # Main library: required.
+    if ! _fetch_feed "$KIWIX_LIBRARY_API" main "$main_out" 60 209715200 ERROR; then
+        rm -f "${tmps[@]}"
+        return 1
+    fi
+    local main_count
+    main_count=$(wc -l < "$main_out")
+
+    # Community library: optional. A failure has already been logged (one WARN);
+    # the run carries on with the main library only.
+    local comm_rc=0
+    _fetch_feed "$KIWIX_COMMUNITY_API" community "$comm_out" 20 2097152 WARN || comm_rc=$?
+    local -a comm_arg=()
+    if [ "$comm_rc" -eq 0 ]; then
+        comm_arg=(src=c "$comm_out")
+    else
+        COMMUNITY_OK=false
+    fi
+
+    # Main lines first, then community lines whose title stem the main library
+    # does not list (the main library wins). The stem is the file name without
+    # .zim and then without the _YYYY-MM[a-z] version, so dated and undated names
+    # compare equal; the version is spelled out because old mawk ignores {4}.
+    # Dropped stems are collected in first-seen order, once each.
+    # A community line must also be a plain ASCII file name (a non-ASCII version
+    # letter would escape this stem yet still read as a version to bash's
+    # [[:lower:]] in a UTF-8 locale) served from /zim/community/, so the
+    # [community] label can be trusted; anything else is ignored and counted.
+    if ! KU_STATS="$stats" awk -F'|' '
+            function stem(f) {
+                sub(/\.zim$/, "", f)
+                sub(/_[0-9][0-9][0-9][0-9]-[0-9][0-9][a-z]?$/, "", f)
+                return f
+            }
+            src == "m" { inmain[stem($2)] = 1; print; next }
+            $2 !~ /^[A-Za-z0-9._-]+\.zim$/ || $3 !~ /^https:\/\/[^\/]+\/zim\/community\// { bad++; next }
+            {
+                s = stem($2)
+                if (s in inmain) {
+                    if (!(s in dropped)) { dropped[s] = 1; nd++; list = list (nd > 1 ? ", " : "") s }
+                    next
+                }
+                kept++
+                print
+            }
+            END { printf "%d %d %d %s\n", kept, bad, nd, list > ENVIRON["KU_STATS"] }
+        ' src=m "$main_out" "${comm_arg[@]}" > "$merged"; then
+        log "ERROR" "Failed to assemble the library data"
+        rm -f "${tmps[@]}"
+        return 1
+    fi
+    local comm_kept n_bad n_dropped dropped_list
+    if ! read -r comm_kept n_bad n_dropped dropped_list < "$stats"; then
+        log "ERROR" "Failed to assemble the library data"
+        rm -f "${tmps[@]}"
+        return 1
+    fi
+
+    if ! mv -f "$merged" "$LIBRARY_CACHE"; then
+        log "ERROR" "Failed to save the library data to ${LIBRARY_CACHE}"
+        rm -f "${tmps[@]}"
+        return 1
+    fi
+    rm -f "${tmps[@]}"
+
+    if [ "$n_bad" -gt 0 ]; then
+        log "INFO" "Ignored ${n_bad} community catalog entr(y/ies) with an unexpected file name or download location"
+    fi
+    if [ "$n_dropped" -gt 0 ]; then
+        log "INFO" "${n_dropped} title(s) in both libraries; using the main library's copy: ${dropped_list}"
+    fi
+    local comm_note=""
+    [ "$comm_kept" -gt 0 ] && comm_note=" (+${comm_kept} community)"
+    log "INFO" "Library data updated - found ${main_count} entries${comm_note}"
+    return 0
 }
 
 find_latest_zim() {
@@ -640,12 +784,21 @@ find_latest_zim() {
     local base_re="${base_name//./\\.}"
     local alt_re="${alt_name//./\\.}"
 
+    # Renamed titles (rename table) and all Wiktionary titles (nopic fallback) are
+    # main-library titles: a community entry never stands in for them, not even
+    # under the old name (see README, "Community library").
+    local main_only=false
+    if [ -n "$alt_name" ] || [[ "$base_name" == wiktionary_* ]]; then
+        main_only=true
+    fi
+
     # Search for matching entry in library
     local result=""
     local best_match=""
     local best_date=""
     
     while IFS='|' read -r publisher filename path size articles; do
+        if $main_only && _is_community_url "$path"; then continue; fi
         local file_base="${filename%.zim}"
         
         # Exact match
@@ -689,6 +842,7 @@ find_latest_zim() {
             local nopic_name="${base_name%_maxi}_nopic"
             local nopic_re="${nopic_name//./\\.}"
             while IFS='|' read -r publisher filename path size articles; do
+                if $main_only && _is_community_url "$path"; then continue; fi
                 local file_base="${filename%.zim}"
                 if [[ "$file_base" =~ ^${nopic_re}(_${ZIM_VER_RE})?$ ]]; then
                     result="${publisher}|${filename}|${path}|${size}|${articles}"
@@ -835,6 +989,12 @@ Notes:
      assume a local filesystem; the threat model is peer users, not root.
    * Under sudo, pass -E (or set the KIWIX_* vars in the sudo environment) if you
      need your KIWIX_WORK_DIR/KIWIX_ZIM_LIBRARY overrides to survive.
+   * Two catalogs are read: the main Kiwix library and the community library
+     (always on). Only ZIMs already present are updated; community updates are
+     marked [community]. The main library wins when both list a title, and
+     renamed and Wiktionary titles never come from the community library. If
+     the community catalog is unavailable the run warns once and continues
+     with the main library. See README, "Community library".
 EOF
 }
 
@@ -2043,7 +2203,10 @@ analyze_updates() {
                 fi
                 ;;
         esac
-        
+        if _is_community_url "$latest_url"; then
+            details="${details} [community]"
+        fi
+
         if $update_needed; then
             total_updates=$((total_updates + 1))
             total_download_size=$((total_download_size + remote_size))
@@ -2079,9 +2242,12 @@ analyze_updates() {
     # They never update again. A rename needs a find_latest_zim rename-table
     # entry; a withdrawn title stays at its last version.
     if [ ${#unmatched[@]} -gt 0 ]; then
-        local unmatched_list
+        local unmatched_list unmatched_note=""
         printf -v unmatched_list '%s, ' "${unmatched[@]}"
-        log "WARN" "${#unmatched[@]} local ZIM(s) match nothing in the Kiwix catalog (renamed or withdrawn upstream): ${unmatched_list%, }"
+        if ! ${COMMUNITY_OK}; then
+            unmatched_note=" (community library unavailable this run — some of these may be community books)"
+        fi
+        log "WARN" "${#unmatched[@]} local ZIM(s) match nothing in the Kiwix catalog (renamed or withdrawn upstream): ${unmatched_list%, }${unmatched_note}"
     fi
     # Held back stays held back until a build with enough articles appears, so
     # say so every run rather than reporting these as merely "up to date".
@@ -2175,7 +2341,11 @@ do_smart_update() {
         local filename=$(basename "$f")
         local new_filepath="${WORK_DIR}/${new_name}.zim"
 
-        log "INFO" "Updating ${filename} to ${new_name}.zim"
+        local source_note=""
+        if _is_community_url "$remote_url"; then
+            source_note=" [community]"
+        fi
+        log "INFO" "Updating ${filename} to ${new_name}.zim${source_note}"
         
         # Check space if different files
         if [ "$f" != "$new_filepath" ]; then
@@ -2439,7 +2609,7 @@ clean_state() {
           "${WORK_DIR}"/.heartbeat \
           "${WORK_DIR}"/.progress \
           "${STATUS_FILE}" \
-          "${LIBRARY_CACHE}" 2>/dev/null || true
+          "${LIBRARY_CACHE}" "${LIBRARY_CACHE}".* 2>/dev/null || true
     if $stale_marker; then
         local msg="A previous run stopped kiwix-serve and did not restart it — start it if it should be running"
         log "WARN" "$msg"

@@ -1109,6 +1109,285 @@ FILES_TO_UPDATE=(); rm -f "$ZIM_LIBRARY"
 UPDATE_CRITERIA=all   # restore the harness global (leak is bidirectional)
 
 # ======================================================================
+echo; echo "########## CL — community library (second, optional catalog) ##########"
+# The curl stub serves $CATALOG for the main feed and $CATALOG_COMMUNITY for the
+# community feed (an empty valid feed when unset; STUB_COMMUNITY_FAIL=1 = exit 22).
+# Every case runs in this shell (never $(...)), so COMMUNITY_OK stays visible, and
+# starts with no cache, so it really fetches. WARN/INFO are read from $LOG_FILE;
+# stderr (QUIET=true) only ever carries ERROR.
+cl_entry(){ # $1=file stem  $2=directory under /zim/
+    printf '<entry>\n<name>%s</name>\n<publisher>\n<name>P</name>\n</publisher>\n<link rel="http://opds-spec.org/acquisition/open-access" type="application/x-zim" href="https://lb.download.kiwix.org/zim/%s/%s.zim.meta4" length="100"/>\n</entry>\n' "$1" "$2" "$1"
+}
+cl_feed(){ # $1=out file  $2=totalResults ('none' omits it)  $3=directory  $4..=stems
+    local out="$1" tr="$2" dir="$3" s; shift 3
+    { echo '<feed>'; [ "$tr" != none ] && echo "<totalResults>${tr}</totalResults>"
+      for s in "$@"; do cl_entry "$s" "$dir"; done; echo '</feed>'; } > "$out"
+}
+# Temp files fetch_library_data left next to the cache.
+cl_temps(){ find "$(dirname "$LIBRARY_CACHE")" -maxdepth 1 -name "${LIBRARY_CACHE##*/}.*" | wc -l; }
+# cl_fetch: fetch_library_data with CATALOG=$CL_MAIN (override with a CATALOG=
+# prefix on the call) -> CL_RC; stderr in $CL_ERR. The caller sets up the cache.
+CL_ERR="$ROOT/cl.err"
+cl_fetch(){
+    : > "$LOG_FILE"
+    LOGFILE_SAFE=true QUIET=true CATALOG="${CATALOG:-$CL_MAIN}" fetch_library_data >/dev/null 2>"$CL_ERR"; CL_RC=$?
+}
+cl_files(){ cut -d'|' -f2 "$LIBRARY_CACHE" | tr '\n' ','; }
+cl_comm_warns(){ grep -c 'Community catalog' "$LOG_FILE"; }
+# Shared failure expectations (CL2, CL3, CL3b): rc 0, main lines only, one WARN
+# naming $2, no ERROR anywhere, COMMUNITY_OK=false, no temp file left.
+cl_expect_degraded(){ # $1=label  $2=reason text the WARN must contain
+    { [ "$CL_RC" -eq 0 ] && [ "$(cl_files)" = "$CL_MAIN_FILES" ] && [ "$(cl_comm_warns)" -eq 1 ] \
+        && grep -F 'Community catalog' "$LOG_FILE" | grep -qF "$2" \
+        && grep -F 'Community catalog' "$LOG_FILE" | grep -qF -- '— community books not checked this run' \
+        && grep -F 'Community catalog' "$LOG_FILE" | grep -qF '[WARN]' \
+        && ! grep -qF '[ERROR]' "$LOG_FILE" && [ ! -s "$CL_ERR" ] \
+        && [ "$COMMUNITY_OK" = false ] && [ "$(cl_temps)" -eq 0 ]; } \
+      && pass "$1" \
+      || fail "$1: rc=$CL_RC files='$(cl_files)' warns=$(cl_comm_warns) ok=$COMMUNITY_OK temps=$(cl_temps) stderr='$(cat "$CL_ERR")' log='$(cat "$LOG_FILE")'"
+}
+CL_MAIN="$ROOT/cl_main.xml"; CL_COMM="$ROOT/cl_comm.xml"
+cl_feed "$CL_MAIN" 2 x cla_2026-01 clb_2026-01
+CL_MAIN_FILES="cla_2026-01.zim,clb_2026-01.zim,"
+cl_feed "$CL_COMM" 2 community clc_2026-02 cld_2026-02
+
+# --- CL1: both feeds valid -> main lines, then community lines ---
+rm -f "$LIBRARY_CACHE"; : > "$CURL_LOG"
+CATALOG_COMMUNITY="$CL_COMM" cl_fetch
+{ [ "$CL_RC" -eq 0 ] && [ "$(cl_files)" = "${CL_MAIN_FILES}clc_2026-02.zim,cld_2026-02.zim," ] \
+    && [ "$(cut -d'|' -f3 "$LIBRARY_CACHE" | sed -n '3p')" = "https://lb.download.kiwix.org/zim/community/clc_2026-02.zim" ] \
+    && grep -qF 'Library data updated - found 2 entries (+2 community)' "$LOG_FILE" \
+    && [ "$(cl_comm_warns)" -eq 0 ] && [ "$COMMUNITY_OK" = true ] && [ "$(cl_temps)" -eq 0 ]; } \
+  && pass "CL1 both feeds: cache = main lines then community lines; INFO counts '+2 community'; no temp left" \
+  || fail "CL1 rc=$CL_RC files='$(cl_files)' ok=$COMMUNITY_OK temps=$(cl_temps) log='$(cat "$LOG_FILE")'"
+
+# --- CL1b: the community fetch has the same transport rules, tighter limits ---
+CL_ARGV=$(grep -F 'opds.community.library.kiwix.org' "$CURL_LOG" | head -1)
+{ [ -n "$CL_ARGV" ] && grep -qF -- ' --max-redirs 0 ' <<<"$CL_ARGV" && grep -qF -- ' --proto =https ' <<<"$CL_ARGV" \
+    && grep -qF -- ' --proto-redir =https ' <<<"$CL_ARGV" && grep -qF -- ' --max-time 20 ' <<<"$CL_ARGV" \
+    && grep -qF -- ' --max-filesize 2097152 ' <<<"$CL_ARGV" && grep -qF -- ' --fail ' <<<"$CL_ARGV" \
+    && grep -qE -- ' -[a-zA-Z]*L[a-zA-Z]* ' <<<"$CL_ARGV"; } \
+  && pass "CL1b community curl: -L --max-redirs 0, https-only, --max-time 20, --max-filesize 2 MiB, --fail" \
+  || fail "CL1b community curl argv: '$CL_ARGV'"
+CL_MAIN_ARGV=$(grep -F 'opds.library.kiwix.org' "$CURL_LOG" | head -1)
+{ grep -qF -- ' --max-time 60 ' <<<"$CL_MAIN_ARGV" && grep -qF -- ' --max-filesize 209715200 ' <<<"$CL_MAIN_ARGV"; } \
+  && pass "CL1b main curl keeps --max-time 60 and the 200 MiB cap" || fail "CL1b main curl argv: '$CL_MAIN_ARGV'"
+
+# --- CL2: community curl fails -> main only, one WARN, nothing at ERROR ---
+rm -f "$LIBRARY_CACHE"
+STUB_COMMUNITY_FAIL=1 CATALOG_COMMUNITY="$CL_COMM" cl_fetch
+cl_expect_degraded "CL2 community fetch fails: rc 0, main lines only, one WARN, no ERROR, COMMUNITY_OK=false" "fetch failed (curl exit 22)"
+
+# --- CL3: community truncated (5 of 49) next to a 5000-entry main feed. Combined,
+# 5005 of 5049 is over 99%: only a per-feed check catches it. ---
+CL_BIG="$ROOT/cl_big.xml"
+{ echo '<feed>'; echo '<totalResults>5000</totalResults>'
+  for ((i = 1; i <= 5000; i++)); do cl_entry "clbig${i}_2026-01" x; done; echo '</feed>'; } > "$CL_BIG"
+CL_TRUNC="$ROOT/cl_trunc.xml"
+cl_feed "$CL_TRUNC" 49 community cltr1_2026-01 cltr2_2026-01 cltr3_2026-01 cltr4_2026-01 cltr5_2026-01
+rm -f "$LIBRARY_CACHE"
+CATALOG="$CL_BIG" CATALOG_COMMUNITY="$CL_TRUNC" cl_fetch
+{ [ "$CL_RC" -eq 0 ] && [ "$(wc -l < "$LIBRARY_CACHE")" -eq 5000 ] && ! grep -qF '/zim/community/' "$LIBRARY_CACHE" \
+    && [ "$(cl_comm_warns)" -eq 1 ] && grep -qF 'Community catalog truncated: feed carried 5 of 49 entries' "$LOG_FILE" \
+    && ! grep -qF '[ERROR]' "$LOG_FILE" && [ ! -s "$CL_ERR" ] \
+    && [ "$COMMUNITY_OK" = false ] && [ "$(cl_temps)" -eq 0 ]; } \
+  && pass "CL3 community truncated (5 of 49) beside 5000 main: per-feed guard WARNs, no partial community lines, stderr empty under -q" \
+  || fail "CL3 rc=$CL_RC lines=$(wc -l < "$LIBRARY_CACHE" 2>/dev/null) community-lines=$(grep -cF '/zim/community/' "$LIBRARY_CACHE" 2>/dev/null) ok=$COMMUNITY_OK temps=$(cl_temps) stderr='$(cat "$CL_ERR")' log='$(cat "$LOG_FILE")'"
+
+# --- CL3b: community feed without <totalResults> ---
+CL_NOTR="$ROOT/cl_notr.xml"; cl_feed "$CL_NOTR" none community clc_2026-02 cld_2026-02
+rm -f "$LIBRARY_CACHE"
+CATALOG_COMMUNITY="$CL_NOTR" cl_fetch
+cl_expect_degraded "CL3b community without <totalResults>: rc 0, main only, one WARN, no ERROR, COMMUNITY_OK=false" "<totalResults> missing or unparseable"
+
+# --- CL4: an empty community feed (0 of 0) is a valid result, not an outage ---
+CL_EMPTY="$ROOT/cl_empty.xml"; cl_feed "$CL_EMPTY" 0 community
+rm -f "$LIBRARY_CACHE"
+CATALOG_COMMUNITY="$CL_EMPTY" cl_fetch
+{ [ "$CL_RC" -eq 0 ] && [ "$(cl_files)" = "$CL_MAIN_FILES" ] && [ "$(cl_comm_warns)" -eq 0 ] \
+    && [ "$COMMUNITY_OK" = true ] && grep -qE 'Library data updated - found 2 entries$' "$LOG_FILE" && [ "$(cl_temps)" -eq 0 ] \
+    && grep -qF '[INFO] The community library catalog is empty' "$LOG_FILE"; } \
+  && pass "CL4 empty community feed (0/0): rc 0, no WARN, one INFO line, COMMUNITY_OK=true, no '+N community'" \
+  || fail "CL4 rc=$CL_RC files='$(cl_files)' ok=$COMMUNITY_OK log='$(cat "$LOG_FILE")'"
+
+# --- CL5: main fails -> rc 1, ERROR, the stale prior cache is left byte-identical ---
+CL_PRIOR="$ROOT/cl_prior"
+printf 'pub|prior_2025-01.zim|https://lb.download.kiwix.org/zim/x/prior_2025-01.zim|1|\n' > "$LIBRARY_CACHE"
+touch -d '2 hours ago' "$LIBRARY_CACHE"; cp -p "$LIBRARY_CACHE" "$CL_PRIOR"
+CL_BADMAIN="$ROOT/cl_badmain.xml"; cl_feed "$CL_BADMAIN" 3602 x cla_2026-01
+CATALOG="$CL_BADMAIN" CATALOG_COMMUNITY="$CL_COMM" cl_fetch
+{ [ "$CL_RC" -eq 1 ] && grep -qF 'ERROR: Catalog truncated' "$CL_ERR" && cmp -s "$LIBRARY_CACHE" "$CL_PRIOR" \
+    && [ "$(cl_temps)" -eq 0 ]; } \
+  && pass "CL5 main fails: rc 1, ERROR, stale prior cache byte-identical, no temp left" \
+  || fail "CL5 rc=$CL_RC stderr='$(cat "$CL_ERR")' same=$(cmp -s "$LIBRARY_CACHE" "$CL_PRIOR" && echo y || echo n) temps=$(cl_temps)"
+
+# --- CL5b: the final mv onto the cache fails -> rc 1, prior cache untouched ---
+# A PATH mv that refuses only when its destination (last argument) is the cache.
+export CL_MV_REFUSE="$LIBRARY_CACHE" CL_REAL_MV
+CL_REAL_MV=$(PATH=/usr/bin:/bin command -v mv)
+cat > "$ROOT/bin/mv" <<'S'
+#!/bin/bash
+for last; do :; done
+[ "${last:-}" = "$CL_MV_REFUSE" ] && exit 1
+exec "$CL_REAL_MV" "$@"
+S
+chmod +x "$ROOT/bin/mv"; hash -r
+cp -p "$CL_PRIOR" "$LIBRARY_CACHE"
+CATALOG_COMMUNITY="$CL_COMM" cl_fetch
+rm -f "$ROOT/bin/mv"; hash -r; unset CL_MV_REFUSE
+{ [ "$CL_RC" -eq 1 ] && [ -s "$CL_ERR" ] && cmp -s "$LIBRARY_CACHE" "$CL_PRIOR" && [ "$(cl_temps)" -eq 0 ]; } \
+  && pass "CL5b cache mv fails: rc 1, prior cache byte-identical, no temp left" \
+  || fail "CL5b rc=$CL_RC stderr='$(cat "$CL_ERR")' same=$(cmp -s "$LIBRARY_CACHE" "$CL_PRIOR" && echo y || echo n) temps=$(cl_temps)"
+
+# --- CL6: a local community book older than the catalog is flagged, labelled,
+# and not reported as unmatched (an unrelated unmatched file still is, plainly) ---
+rm -f "$WORK_DIR"/*.zim "$ZIM_LIBRARY" "$LIBRARY_CACHE" 2>/dev/null; : > "$LOG_FILE"
+mkzim "$WORK_DIR/clc_2025-01.zim"; mkzim "$WORK_DIR/cla_2025-01.zim"; mkzim "$WORK_DIR/clnone_2025-01.zim"
+FILES_TO_UPDATE=()
+KIWIX_BACKGROUND="" QUIET=false LOGFILE_SAFE=true UPDATE_CRITERIA=all CATALOG="$CL_MAIN" CATALOG_COMMUNITY="$CL_COMM" \
+  analyze_updates > "$ROOT/cl6.out" 2>&1
+cl6_warn=$(grep 'match nothing in the Kiwix catalog' "$LOG_FILE")
+{ printf '%s\n' "${FILES_TO_UPDATE[@]}" | grep -qF 'https://lb.download.kiwix.org/zim/community/clc_2026-02.zim' \
+    && grep -qE '^clc_2025-01\.zim .* \[community\]$' "$ROOT/cl6.out" \
+    && grep -E '^cla_2025-01\.zim ' "$ROOT/cl6.out" | grep -qv 'community' \
+    && grep -qF 'clnone_2025-01.zim' <<<"$cl6_warn" && ! grep -qF 'clc_' <<<"$cl6_warn" \
+    && ! grep -qF 'community library unavailable' <<<"$cl6_warn"; } \
+  && pass "CL6 local community ZIM: flagged, Details end ' [community]', absent from the unmatched WARN (no outage note)" \
+  || fail "CL6 files=(${FILES_TO_UPDATE[*]}) out='$(cat "$ROOT/cl6.out")' warn='$cl6_warn'"
+
+# --- CL7: the same stem in both, community newer -> the main entry is chosen ---
+CL7_MAIN="$ROOT/cl7_main.xml"; cl_feed "$CL7_MAIN" 1 x clsame_2026-01
+CL7_COMM="$ROOT/cl7_comm.xml"; cl_feed "$CL7_COMM" 1 community clsame_2026-06
+rm -f "$LIBRARY_CACHE"
+CATALOG="$CL7_MAIN" CATALOG_COMMUNITY="$CL7_COMM" cl_fetch
+cl7_pick=$(find_latest_zim clsame_2025-01.zim)
+{ [ "$CL_RC" -eq 0 ] && [ "$(cut -d'|' -f2 <<<"$cl7_pick")" = "clsame_2026-01.zim" ] \
+    && ! grep -qF 'clsame_2026-06' "$LIBRARY_CACHE"; } \
+  && pass "CL7 same stem in both, community newer: the main entry is chosen; community line not cached" \
+  || fail "CL7 rc=$CL_RC pick='$cl7_pick' cache='$(cat "$LIBRARY_CACHE")'"
+
+# --- CL8: stems compare without the version (two community versions vs one
+# main, and an undated community name vs a dated main one); each named once ---
+CL8_MAIN="$ROOT/cl8_main.xml"; cl_feed "$CL8_MAIN" 2 x cl8foo_2026-01 cl8dup_2026-01
+CL8_COMM="$ROOT/cl8_comm.xml"; cl_feed "$CL8_COMM" 4 community cl8dup_2026-02 cl8dup_2026-03 cl8foo cl8keep_2026-01
+rm -f "$LIBRARY_CACHE"
+CATALOG="$CL8_MAIN" CATALOG_COMMUNITY="$CL8_COMM" cl_fetch
+cl8_info=$(grep 'in both libraries' "$LOG_FILE")
+{ [ "$CL_RC" -eq 0 ] && [ "$(grep -c 'in both libraries' "$LOG_FILE")" -eq 1 ] && grep -qF '[INFO]' <<<"$cl8_info" \
+    && grep -qE "2 title\(s\) in both libraries; using the main library's copy: cl8dup, cl8foo$" <<<"$cl8_info" \
+    && ! grep -E '/zim/community/cl8(dup|foo)' "$LIBRARY_CACHE" | grep -q . \
+    && [ "$(cl_files)" = "cl8foo_2026-01.zim,cl8dup_2026-01.zim,cl8keep_2026-01.zim," ] \
+    && grep -qF 'found 2 entries (+1 community)' "$LOG_FILE"; } \
+  && pass "CL8 version-less stems: INFO names cl8dup and cl8foo once each; neither community copy cached" \
+  || fail "CL8 rc=$CL_RC info='$cl8_info' files='$(cl_files)' log='$(cat "$LOG_FILE")'"
+
+# --- CL9: community down while a local community ZIM is present -> the
+# unmatched WARN says the community library was unavailable ---
+rm -f "$WORK_DIR"/*.zim "$LIBRARY_CACHE" 2>/dev/null; : > "$LOG_FILE"
+mkzim "$WORK_DIR/clc_2025-01.zim"
+FILES_TO_UPDATE=()
+STUB_COMMUNITY_FAIL=1 LOGFILE_SAFE=true CATALOG="$CL_MAIN" analyze_updates >/dev/null 2>&1
+cl9_warn=$(grep 'match nothing in the Kiwix catalog' "$LOG_FILE")
+{ grep -qF 'clc_2025-01.zim' <<<"$cl9_warn" \
+    && grep -qF '(community library unavailable this run — some of these may be community books)' <<<"$cl9_warn" \
+    && [ "$COMMUNITY_OK" = false ]; } \
+  && pass "CL9 community down: unmatched WARN carries the 'community library unavailable' note" \
+  || fail "CL9 ok=$COMMUNITY_OK warn='$cl9_warn'"
+
+# --- CL10: the per-file download INFO line names a community source ---
+rm -f "$WORK_DIR"/*.zim 2>/dev/null; : > "$LOG_FILE"
+mkzim "$WORK_DIR/cl10a_2025-01.zim"; mkzim "$WORK_DIR/cl10b_2025-01.zim"
+FILES_TO_UPDATE=(
+  "$WORK_DIR/cl10a_2025-01.zim|https://lb.download.kiwix.org/zim/community/cl10a_2026-01.zim|cl10a_2026-01|100"
+  "$WORK_DIR/cl10b_2025-01.zim|https://lb.download.kiwix.org/zim/x/cl10b_2026-01.zim|cl10b_2026-01|100"
+)
+LOGFILE_SAFE=true YES_TO_ALL=false MIRROR_SCHEME=https SIZE_CL=100 EFFECTIVE_URL="https://m.invalid/f.zim" \
+  do_smart_update <<<$'n\nn' >/dev/null 2>&1
+{ grep -qE '\[INFO\] Updating cl10a_2025-01\.zim to cl10a_2026-01\.zim \[community\]$' "$LOG_FILE" \
+    && grep -qE '\[INFO\] Updating cl10b_2025-01\.zim to cl10b_2026-01\.zim$' "$LOG_FILE"; } \
+  && pass "CL10 do_smart_update INFO: ' [community]' for a community URL, no suffix for a seeded 4-field main entry" \
+  || fail "CL10 log='$(grep 'Updating' "$LOG_FILE")'"
+
+# --- CL12: a community entry with a non-ASCII version letter is ignored. To
+# bash's [[:lower:]] in a UTF-8 locale it would read as a newer version of the
+# main title (and then be refused as unsafe, freezing that title's updates). ---
+CL12_MAIN="$ROOT/cl12_main.xml"; cl_feed "$CL12_MAIN" 1 x cl12w_2026-01
+CL12_COMM="$ROOT/cl12_comm.xml"; cl_feed "$CL12_COMM" 2 community 'cl12w_2099-12é' cl12ok_2026-01
+rm -f "$LIBRARY_CACHE"
+CATALOG="$CL12_MAIN" CATALOG_COMMUNITY="$CL12_COMM" cl_fetch
+# The pick check only bites where [[:lower:]] sees 'é' (a UTF-8 locale).
+locale -a 2>/dev/null | grep -qiE '^c\.utf-?8$' || fail "CL12 needs the C.UTF-8 locale (the pick check would pass vacuously)"
+cl12_pick=$(LC_ALL=C.UTF-8 find_latest_zim cl12w_2025-01.zim)
+{ [ "$CL_RC" -eq 0 ] && [ "$(cut -d'|' -f2 <<<"$cl12_pick")" = "cl12w_2026-01.zim" ] \
+    && ! grep -qF 'cl12w_2099' "$LIBRARY_CACHE" && grep -qF 'cl12ok_2026-01.zim' "$LIBRARY_CACHE" \
+    && grep -qF '[INFO] Ignored 1 community catalog entr' "$LOG_FILE"; } \
+  && pass "CL12 non-ASCII community version letter: entry ignored (INFO), the main title still updates (UTF-8)" \
+  || fail "CL12 rc=$CL_RC pick='$cl12_pick' cache='$(cat "$LIBRARY_CACHE")' log='$(cat "$LOG_FILE")'"
+
+# --- CL13: a community entry served from outside /zim/community/ is ignored, so
+# the [community] label always matches the feed it came from ---
+CL13_COMM="$ROOT/cl13_comm.xml"; cl_feed "$CL13_COMM" 2 wikipedia cl13off_2026-05
+cl_entry cl13on_2026-05 community >> "$CL13_COMM"   # appended after </feed>: still parsed, one per line
+rm -f "$LIBRARY_CACHE"
+CATALOG_COMMUNITY="$CL13_COMM" cl_fetch
+{ [ "$CL_RC" -eq 0 ] && ! grep -qF 'cl13off' "$LIBRARY_CACHE" \
+    && grep -qF 'https://lb.download.kiwix.org/zim/community/cl13on_2026-05.zim' "$LIBRARY_CACHE" \
+    && grep -qF '[INFO] Ignored 1 community catalog entr' "$LOG_FILE"; } \
+  && pass "CL13 community entry outside /zim/community/: ignored (INFO); an in-path one is kept" \
+  || fail "CL13 rc=$CL_RC cache='$(cat "$LIBRARY_CACHE")' log='$(cat "$LOG_FILE")'"
+
+# --- CL14: a renamed title (rename table) never takes a community entry, not
+# even a newer one under the old name: the main library's new name wins ---
+CL14_MAIN="$ROOT/cl14_main.xml"; cl_feed "$CL14_MAIN" 1 x ted_mul_ted-ed_2026-06
+CL14_COMM="$ROOT/cl14_comm.xml"; cl_feed "$CL14_COMM" 1 community teded_en_all_2099-01
+rm -f "$LIBRARY_CACHE"
+CATALOG="$CL14_MAIN" CATALOG_COMMUNITY="$CL14_COMM" cl_fetch
+cl14_pick=$(find_latest_zim teded_en_all_2025-01.zim)
+{ [ "$CL_RC" -eq 0 ] && grep -qF 'teded_en_all_2099-01' "$LIBRARY_CACHE" \
+    && [ "$(cut -d'|' -f2 <<<"$cl14_pick")" = "ted_mul_ted-ed_2026-06.zim" ]; } \
+  && pass "CL14 renamed title: a newer community entry under the old name is ignored; main's new name is chosen" \
+  || fail "CL14 rc=$CL_RC pick='$cl14_pick' cache='$(cat "$LIBRARY_CACHE")'"
+
+# --- CL15: wiktionary titles (nopic fallback) never take a community entry,
+# neither a dated one under the title itself nor a community nopic build ---
+CL15_MAIN="$ROOT/cl15_main.xml"; cl_feed "$CL15_MAIN" 1 x wiktionary_xx_all_nopic_2026-01
+CL15_COMM="$ROOT/cl15_comm.xml"; cl_feed "$CL15_COMM" 3 community wiktionary_xx_all_2099-01 wiktionary_yy_all_nopic_2026-01 wiktionary_zz_all_nopic_2099-01
+rm -f "$LIBRARY_CACHE"
+CATALOG="$CL15_MAIN" CATALOG_COMMUNITY="$CL15_COMM" cl_fetch
+cl15_pick=$(find_latest_zim wiktionary_xx_all_2025-01.zim)
+cl15_rc_yy=0; cl15_yy=$(find_latest_zim wiktionary_yy_all_2025-01.zim) || cl15_rc_yy=$?
+cl15_rc_zz=0; cl15_zz=$(find_latest_zim wiktionary_zz_all_nopic_2025-01.zim) || cl15_rc_zz=$?
+{ [ "$CL_RC" -eq 0 ] && [ "$(cut -d'|' -f2 <<<"$cl15_pick")" = "wiktionary_xx_all_nopic_2026-01.zim" ] \
+    && [ "$cl15_rc_yy" -ne 0 ] && [ -z "$cl15_yy" ] && [ "$cl15_rc_zz" -ne 0 ] && [ -z "$cl15_zz" ]; } \
+  && pass "CL15 wiktionary (any flavour, incl. a local _nopic): community builds are never matched" \
+  || fail "CL15 rc=$CL_RC pick='$cl15_pick' yy_rc=$cl15_rc_yy yy='$cl15_yy' zz_rc=$cl15_rc_zz zz='$cl15_zz'"
+
+# --- CL16: a relative WORK_DIR whose path contains '=' (awk would read such an
+# operand as a variable assignment and silently skip that file) ---
+mkdir -p "$ROOT/cl16=x"
+( cd "$ROOT" && LIBRARY_CACHE="cl16=x/.kiwix_library_cache" LOGFILE_SAFE=true QUIET=true \
+    CATALOG="$CL_MAIN" CATALOG_COMMUNITY="$CL_COMM" fetch_library_data </dev/null >/dev/null 2>&1 ); cl16_rc=$?
+{ [ "$cl16_rc" -eq 0 ] \
+    && [ "$(cut -d'|' -f2 "$ROOT/cl16=x/.kiwix_library_cache" | tr '\n' ',')" = "${CL_MAIN_FILES}clc_2026-02.zim,cld_2026-02.zim," ] \
+    && [ "$(find "$ROOT/cl16=x" -maxdepth 1 -name '.kiwix_library_cache.*' | wc -l)" -eq 0 ]; } \
+  && pass "CL16 relative 'a=b' WORK_DIR: both feeds parsed and merged; no temp left" \
+  || fail "CL16 rc=$cl16_rc cache='$(cat "$ROOT/cl16=x/.kiwix_library_cache" 2>/dev/null)'"
+
+# --- CL17: an over-long publisher line is skipped like any other long line ---
+CL17_MAIN="$ROOT/cl17_main.xml"
+{ echo '<feed>'; echo '<totalResults>1</totalResults>'
+  printf '<entry>\n<name>cl17</name>\n<publisher>\n<name>%s</name>\n</publisher>\n' "$(head -c 100001 /dev/zero | tr '\0' P)"
+  printf '<link rel="http://opds-spec.org/acquisition/open-access" type="application/x-zim" href="https://lb.download.kiwix.org/zim/x/cl17_2026-01.zim.meta4" length="100"/>\n</entry>\n</feed>\n'
+} > "$CL17_MAIN"
+rm -f "$LIBRARY_CACHE"
+CATALOG="$CL17_MAIN" cl_fetch
+{ [ "$CL_RC" -eq 0 ] && [ "$(cut -d'|' -f2 "$LIBRARY_CACHE")" = "cl17_2026-01.zim" ] \
+    && [ -z "$(cut -d'|' -f1 "$LIBRARY_CACHE")" ]; } \
+  && pass "CL17 over-long publisher line: skipped (empty publisher), the entry is still parsed" \
+  || fail "CL17 rc=$CL_RC publisher-length=$(cut -d'|' -f1 "$LIBRARY_CACHE" 2>/dev/null | wc -c)"
+FILES_TO_UPDATE=(); rm -f "$WORK_DIR"/*.zim "$LIBRARY_CACHE" 2>/dev/null
+
+# ======================================================================
 echo; echo "########## R — resumable partials through the REAL main (run_main.sh) ##########"
 # Each run is a separate `main` process (lib/run_main.sh), so main's clean_state
 # at start and cleanup at exit act on TEMP_DIR exactly as in production. Seeds
@@ -1303,6 +1582,32 @@ r6_seed; r6 check-updates
   && pass "R6 check-updates keeps every partial even when space is short" \
   || fail "R6 check-updates discarded a partial; old=$(r_has "$r6_old"); $(r_why)"
 
+# --- CL11: a local community book is updated end to end from /zim/community/ ----
+reset_case
+head -c 100 /dev/zero > "$KIWIX_WORK_DIR/CY_2025-01.zim"
+CL11_URL="https://lb.download.kiwix.org/zim/community/CY_2026-01.zim"
+CL11_CAT="$ROOT/cl11_comm.xml"
+printf '<feed>\n<totalResults>1</totalResults>\n<entry>\n<name>CY_2026-01</name>\n<publisher>\n<name>P</name>\n</publisher>\n<link rel="http://opds-spec.org/acquisition/open-access" type="application/x-zim" href="%s.meta4" length="%s"/>\n</entry>\n</feed>\n' \
+    "$CL11_URL" "$R_SIZE" > "$CL11_CAT"
+: > "$CURL_LOG"
+CATALOG_COMMUNITY="$CL11_CAT" r_go smart-update -y
+{ r_ran && [ -f "$KIWIX_WORK_DIR/CY_2026-01.zim" ] && [ ! -e "$KIWIX_WORK_DIR/CY_2025-01.zim" ] \
+    && grep -qF "$CL11_URL.meta4" "$CURL_LOG" \
+    && grep -qF 'Updating CY_2025-01.zim to CY_2026-01.zim [community]' "$RLOG"; } \
+  && pass "CL11 end to end: a local community book is downloaded from its /zim/community/ URL and installed" \
+  || fail "CL11 new=$(r_has "$KIWIX_WORK_DIR/CY_2026-01.zim") old=$(r_has "$KIWIX_WORK_DIR/CY_2025-01.zim") curl='$(grep -F '/zim/community/' "$CURL_LOG" | head -2)'; $(r_why)"
+rm -f "$KIWIX_WORK_DIR"/CY_*.zim
+
+# --- CL11b: community down under the real main (strict mode): the main update
+# still installs, one WARN, nothing at ERROR; a killed run's cache temp is cleared.
+reset_case
+cl11_stale="$KIWIX_WORK_DIR/.kiwix_library_cache.stale01"; : > "$cl11_stale"
+STUB_COMMUNITY_FAIL=1 r_go smart-update -y
+{ r_ran && [ -f "$KIWIX_WORK_DIR/$RM_NEW" ] && [ "$(grep -c 'Community catalog' "$RLOG")" -eq 1 ] \
+    && ! grep -q 'ERROR' "$R_OUT" && [ ! -e "$cl11_stale" ]; } \
+  && pass "CL11b community down end to end: main update installs, one WARN, no ERROR output, stale cache temp removed" \
+  || fail "CL11b new=$(r_has "$KIWIX_WORK_DIR/$RM_NEW") warns=$(grep -c 'Community catalog' "$RLOG" 2>/dev/null) stale=$(r_has "$cl11_stale") out='$(head -c 300 "$R_OUT")'; $(r_why)"
+
 fi   # RM_TRUST_ERR
 
 # ======================================================================
@@ -1341,6 +1646,21 @@ if [ "${KIWIX_LIVE:-0}" = 1 ]; then
     fi
   else
     echo "SKIP: live endpoint unreachable/timeout (code ${feed_code:-none}; non-flaky opt-in)"
+  fi
+  # The community catalog, probed the same way (production refuses its redirects too).
+  LIVE_COMM="${KIWIX_COMMUNITY_API%%\?*}?count=1"
+  live=$(timeout 30 "$REAL_CURL" -s --proto '=https' -o "$ROOT/catv2_live_comm.xml" \
+    -w '%{http_code}\t%{content_type}\t%{redirect_url}' "$LIVE_COMM" 2>/dev/null)
+  IFS=$'\t' read -r comm_code comm_ct comm_redirect <<<"$live"
+  if [[ "$comm_code" == 3?? ]]; then
+    fail "LIVE community catalog URL redirects ($comm_code -> ${comm_redirect:-?}) — catalog moved? update KIWIX_COMMUNITY_API"
+  elif [[ "$comm_code" == 4?? ]]; then
+    fail "LIVE community catalog URL returns $comm_code — endpoint retired? update KIWIX_COMMUNITY_API"
+  elif [ "$comm_code" = 200 ]; then
+    pass "LIVE community catalog URL serves 200 directly (no redirect)"
+    if grep -qi 'xml' <<<"$comm_ct"; then pass "LIVE community feed is XML"; else fail "LIVE community feed not XML: $comm_ct"; fi
+  else
+    echo "SKIP: live community endpoint unreachable/timeout (code ${comm_code:-none}; non-flaky opt-in)"
   fi
 fi
 
