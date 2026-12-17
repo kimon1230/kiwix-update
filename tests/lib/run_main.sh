@@ -43,6 +43,9 @@ exit 0
 S
 
 # Non-vacuous curl stub. Logs full argv to $CURL_LOG. Branches:
+#   community catalog (URL on           -> cp $CATALOG_COMMUNITY to -o target, or an
+#     opds.community.library.kiwix.org)    empty valid feed when unset; exit 22 with
+#                                          STUB_COMMUNITY_FAIL=1. Checked first.
 #   catalog fetch (-o, no -w, no head)  -> cp $CATALOG to -o target
 #   metalink (-w %{http_code})          -> write $META4_BODY, echo $META4_CODE
 #   resolve  (-w %{url_effective})      -> honour --proto-redir on EFFECTIVE_URL's
@@ -54,11 +57,12 @@ S
 cat > "$ROOT/bin/curl" <<'S'
 #!/bin/bash
 echo "curl $*" >> "${CURL_LOG:-/dev/null}"
-ofile=""; wfmt=""; head=false; proto_redir=""; hasL=false
+ofile=""; wfmt=""; head=false; proto_redir=""; hasL=false; community=false
 args=("$@"); i=0
 while [ $i -lt ${#args[@]} ]; do
     a="${args[$i]}"
     case "$a" in
+        *opds.community.library.kiwix.org*) community=true ;;
         -o) i=$((i+1)); ofile="${args[$i]}" ;;
         -w) i=$((i+1)); wfmt="${args[$i]}" ;;
         --proto-redir) i=$((i+1)); proto_redir="${args[$i]}" ;;
@@ -74,6 +78,19 @@ scheme_allowed(){ # $1 scheme, $2 like '=http,https'
     for t in $pv; do [ "$t" = "$sch" ] && return 0; done
     return 1
 }
+if $community; then
+    [ "${STUB_COMMUNITY_FAIL:-0}" = 1 ] && exit 22
+    if [ -n "$ofile" ]; then
+        if [ -n "${CATALOG_COMMUNITY:-}" ]; then
+            # A mistyped fixture fails loudly (exit 99 + stderr) instead of looking
+            # like a malformed feed.
+            cp "$CATALOG_COMMUNITY" "$ofile" || { echo "stub: cannot read CATALOG_COMMUNITY=$CATALOG_COMMUNITY" >&2; exit 99; }
+        else
+            printf '<feed>\n<totalResults>0</totalResults>\n</feed>\n' > "$ofile"
+        fi
+    fi
+    exit 0
+fi
 if [[ "$wfmt" == *'%{http_code}'* ]]; then
     [ -n "$ofile" ] && printf '%s' "${META4_BODY:-}" > "$ofile"
     printf '%s' "${META4_CODE:-200}"; exit "${META4_EXIT:-0}"

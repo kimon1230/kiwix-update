@@ -43,8 +43,8 @@ for t in tests/*.sh; do bash "$t" || break; done
 Each suite prints `PASS:`/`FAIL:` lines and a summary; a non-zero exit means a
 failure. The suites are hermetic and need no network.
 
-An **opt-in live smoke** (hits the real Kiwix catalog) is gated behind an env
-var, off by default:
+An **opt-in live smoke** (hits the real Kiwix catalogs, main and community) is
+gated behind an env var, off by default:
 
 ```bash
 KIWIX_LIVE=1 bash tests/verify_catalog_v2.sh
@@ -92,6 +92,12 @@ source "${SCRIPT:-.../kiwix-update.sh}"
 
 - **CI auto-discovers suites.** The workflow loops over `tests/*.sh`, so a new
   suite gates CI automatically — no workflow edit needed.
+
+- **Catalog stubs.** The shared curl stub (`tests/lib/run_main.sh`) serves
+  `$CATALOG` for the main catalog and `$CATALOG_COMMUNITY` for the community
+  catalog. With `CATALOG_COMMUNITY` unset it serves an empty (valid) community
+  catalog, so a test that doesn't care about the community library sees none;
+  `STUB_COMMUNITY_FAIL=1` makes the community fetch fail.
 
 - **Prove new-behaviour tests fail *before* the fix.** A test that only passes on
   the fixed code doesn't prove it catches the bug. Each harness sources the
