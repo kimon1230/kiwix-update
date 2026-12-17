@@ -24,7 +24,8 @@ KIWIX_LIBRARY_API="https://opds.library.kiwix.org/catalog/v2/entries?count=-1"
 KIWIX_COMMUNITY_API="https://opds.community.library.kiwix.org/catalog/v2/entries?count=-1"
 # Version tag of a Kiwix file name: _YYYY-MM, plus one lowercase letter for a
 # same-month rebuild (_2026-09b). Compares correctly as a string. Use UNQUOTED on
-# the right of =~ (quoted, it would match literally).
+# the right of =~ (quoted, it would match literally). Also spelled out by hand
+# in fetch_library_data's merge awk stem() (mawk has no {4}): change both.
 ZIM_VER_RE='[0-9]{4}-[0-9]{2}[[:lower:]]?'
 # A newer catalog build must keep at least this % of the local article count
 # (when both are known) to replace it under the 'newer'/'all' criteria.
@@ -79,8 +80,9 @@ declare -g LIB_TEMP=""
 # Set by the callers of update_kiwix_library, so no return path inside it has
 # to clear it.
 declare -g LIB_BUSY=false
-# False when this run's community catalog fetch failed (set by fetch_library_data;
-# a cache hit leaves it true). Only colours the unmatched-files WARN.
+# False when this run's community catalog fetch failed (set by fetch_library_data,
+# which must run in the current shell for it to reach analyze_updates). Only
+# colours the unmatched-files WARN.
 declare -g COMMUNITY_OK=true
 
 # Commands checked at preflight so a run fails fast rather than mid-operation.
@@ -605,14 +607,17 @@ _fetch_feed() {
     return 0
 }
 
-# A catalog URL served from the community library's download path. Used only on
-# URLs that have already passed analyze_updates' host pin.
+# A catalog URL served from the community library's download path. A path test
+# on any host, not a trust check: callers that act on the URL must host-pin it
+# (analyze_updates does); find_latest_zim uses it only to exclude entries.
 _is_community_url() {
     [[ "$1" =~ ^https://[^/]+/zim/community/ ]]
 }
 
 fetch_library_data() {
-    local cache_age=3600  # Cache for 1 hour
+    # clean_state deletes the cache at the start of every run, so in production
+    # this only spares a second fetch within one run (the tests seed caches).
+    local cache_age=3600
     COMMUNITY_OK=true
 
     # Check if cache exists and is recent
@@ -669,7 +674,8 @@ fetch_library_data() {
     # Main lines first, then community lines whose title stem the main library
     # does not list (the main library wins). The stem is the file name without
     # .zim and then without the _YYYY-MM[a-z] version, so dated and undated names
-    # compare equal; the version is spelled out because old mawk ignores {4}.
+    # compare equal; the version is spelled out because old mawk ignores {4}
+    # (it must match ZIM_VER_RE: change both together).
     # Dropped stems are collected in first-seen order, once each.
     # A community line must also be a plain ASCII file name (a non-ASCII version
     # letter would escape this stem yet still read as a version to bash's
@@ -2000,9 +2006,14 @@ analyze_updates() {
         # whitespace/control char. A hostile catalog cannot steer the download
         # or the metalink anchor off-domain. NB: this pins the URL the FEED hands
         # us (the LB/metalink), not the eventual rotating mirror (see C5).
-        local _url_host=""
-        if [[ "$latest_url" =~ ^https://([^/]+)(/|$) ]]; then
-            _url_host="${BASH_REMATCH[1],,}"   # lowercase the host only
+        # The host must be plain ASCII before it is lowercased: in a UTF-8 locale
+        # ${,,} maps U+0130 to 'i', so an IDN lookalike would pass as kiwix.org.
+        # Listed explicitly because a-z ranges match accented letters in some
+        # locales.
+        local _url_host="" _raw_host=""
+        [[ "$latest_url" =~ ^https://([^/]+)(/|$) ]] && _raw_host="${BASH_REMATCH[1]}"
+        if [[ "$_raw_host" =~ ^[abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.-]+$ ]]; then
+            _url_host="${_raw_host,,}"   # lowercase the host only
         fi
         if [[ ! "$latest_url" =~ ^https:// ]] \
            || [ -z "$_url_host" ] \

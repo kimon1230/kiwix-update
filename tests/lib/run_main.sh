@@ -82,7 +82,9 @@ if $community; then
     [ "${STUB_COMMUNITY_FAIL:-0}" = 1 ] && exit 22
     if [ -n "$ofile" ]; then
         if [ -n "${CATALOG_COMMUNITY:-}" ]; then
-            cp "$CATALOG_COMMUNITY" "$ofile"
+            # A mistyped fixture fails loudly (exit 99 + stderr) instead of looking
+            # like a malformed feed.
+            cp "$CATALOG_COMMUNITY" "$ofile" || { echo "stub: cannot read CATALOG_COMMUNITY=$CATALOG_COMMUNITY" >&2; exit 99; }
         else
             printf '<feed>\n<totalResults>0</totalResults>\n</feed>\n' > "$ofile"
         fi

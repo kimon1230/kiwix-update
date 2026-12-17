@@ -109,6 +109,8 @@ jobs:
           # SKIP_E2E skips the end-to-end resume cases (only verify_c1_sensitivity.sh
           # sets it, for its own inner run). Inherited here it would hide them.
           [ -z "${SKIP_E2E:-}" ] || { echo "SKIP_E2E is set in CI — refusing to skip the end-to-end tests" >&2; exit 1; }
+          # The live smoke is opt-in and reaches the network; CI stays hermetic.
+          [ -z "${KIWIX_LIVE:-}" ] || { echo "KIWIX_LIVE is set in CI — the live smoke is opt-in only" >&2; exit 1; }
           for t in tests/*.sh; do
             echo "=== $t ==="
             bash "$t" || exit 1

@@ -289,6 +289,15 @@ hostpin_test "https://evil.com/zim/a/pintest_2026-01.zim"              reject
 hostpin_test "https://kiwix.org.evil.com/a/pintest_2026-01.zim"        reject
 hostpin_test "https://evilkiwix.org/a/pintest_2026-01.zim"             reject
 hostpin_test "https://lb.download.kiwix.org/../etc/pintest_2026-01.zim" reject
+hostpin_test "https://LB.Download.Kiwix.ORG/zim/a/pintest_2026-01.zim" accept
+# A non-ASCII lookalike host must fail in a UTF-8 locale, where bash lowercases
+# U+0130 to 'i' (it fails trivially under C, so the locale is required).
+if locale -a 2>/dev/null | grep -qiE '^c\.utf-?8$'; then
+    LC_ALL=C.UTF-8 hostpin_test "https://lb.download.kİwİx.org/zim/a/pintest_2026-01.zim" reject
+    LC_ALL=C.UTF-8 hostpin_test "https://lb.download.kiwix.org/zim/a/pintest_2026-01.zim" accept
+else
+    fail "C4 needs the C.UTF-8 locale for the IDN lookalike case"
+fi
 
 # ======================================================================
 echo; echo "########## C5 — transport policy (relaxed / strict / resolve-fail / scheme) ##########"
@@ -1235,7 +1244,7 @@ chmod +x "$ROOT/bin/mv"; hash -r
 cp -p "$CL_PRIOR" "$LIBRARY_CACHE"
 CATALOG_COMMUNITY="$CL_COMM" cl_fetch
 rm -f "$ROOT/bin/mv"; hash -r; unset CL_MV_REFUSE
-{ [ "$CL_RC" -eq 1 ] && [ -s "$CL_ERR" ] && cmp -s "$LIBRARY_CACHE" "$CL_PRIOR" && [ "$(cl_temps)" -eq 0 ]; } \
+{ [ "$CL_RC" -eq 1 ] && grep -qF 'Failed to save the library data' "$CL_ERR" && cmp -s "$LIBRARY_CACHE" "$CL_PRIOR" && [ "$(cl_temps)" -eq 0 ]; } \
   && pass "CL5b cache mv fails: rc 1, prior cache byte-identical, no temp left" \
   || fail "CL5b rc=$CL_RC stderr='$(cat "$CL_ERR")' same=$(cmp -s "$LIBRARY_CACHE" "$CL_PRIOR" && echo y || echo n) temps=$(cl_temps)"
 
@@ -1280,6 +1289,20 @@ cl8_info=$(grep 'in both libraries' "$LOG_FILE")
     && grep -qF 'found 2 entries (+1 community)' "$LOG_FILE"; } \
   && pass "CL8 version-less stems: INFO names cl8dup and cl8foo once each; neither community copy cached" \
   || fail "CL8 rc=$CL_RC info='$cl8_info' files='$(cl_files)' log='$(cat "$LOG_FILE")'"
+
+# --- CL8r: a same-month rebuild letter (_YYYY-MMa) and a dotted stem still
+# compare equal to main's plain version: the newer community copy is dropped ---
+CL8R_MAIN="$ROOT/cl8r_main.xml"; cl_feed "$CL8R_MAIN" 2 x cl8r_2026-01 cl8.dot_2026-02
+CL8R_COMM="$ROOT/cl8r_comm.xml"; cl_feed "$CL8R_COMM" 2 community cl8r_2026-09a cl8.dot_2026-03b
+rm -f "$LIBRARY_CACHE"
+CATALOG="$CL8R_MAIN" CATALOG_COMMUNITY="$CL8R_COMM" cl_fetch
+cl8r_info=$(grep 'in both libraries' "$LOG_FILE")
+cl8r_pick=$(find_latest_zim cl8r_2025-01.zim)
+{ [ "$CL_RC" -eq 0 ] && ! grep -qF '/zim/community/' "$LIBRARY_CACHE" \
+    && [ "$(cut -d'|' -f2 <<<"$cl8r_pick")" = "cl8r_2026-01.zim" ] \
+    && grep -qE "2 title\(s\) in both libraries; using the main library's copy: cl8r, cl8\.dot$" <<<"$cl8r_info"; } \
+  && pass "CL8r rebuild-letter and dotted stems: main copy wins, community lines not cached" \
+  || fail "CL8r rc=$CL_RC pick='$cl8r_pick' info='$cl8r_info' cache='$(cat "$LIBRARY_CACHE")'"
 
 # --- CL9: community down while a local community ZIM is present -> the
 # unmatched WARN says the community library was unavailable ---
@@ -1659,6 +1682,17 @@ if [ "${KIWIX_LIVE:-0}" = 1 ]; then
   elif [ "$comm_code" = 200 ]; then
     pass "LIVE community catalog URL serves 200 directly (no redirect)"
     if grep -qi 'xml' <<<"$comm_ct"; then pass "LIVE community feed is XML"; else fail "LIVE community feed not XML: $comm_ct"; fi
+    # The README's assumptions: a totalResults count, and hrefs that are plain
+    # file names under /zim/community/ (else every entry is silently ignored).
+    # One conforming entry is enough: odd ones are ignored by design.
+    comm_href=$(grep -oE 'href="https://[^/"]+/zim/community/[A-Za-z0-9._-]+\.zim\.meta4"' "$ROOT/catv2_live_comm.xml" | head -1 | cut -d'"' -f2)
+    if grep -q '<totalResults>0</totalResults>' "$ROOT/catv2_live_comm.xml" && [ -z "$comm_href" ]; then
+      echo "SKIP: live community catalog is empty (valid); path/name assumptions not checked"
+    elif grep -q '<totalResults>' "$ROOT/catv2_live_comm.xml" && [ -n "$comm_href" ]; then
+      pass "LIVE community entries match the path/name assumptions ($comm_href)"
+    else
+      fail "LIVE community path/name assumption broken (href='${comm_href:-none}') — see README Assumptions"
+    fi
   else
     echo "SKIP: live community endpoint unreachable/timeout (code ${comm_code:-none}; non-flaky opt-in)"
   fi

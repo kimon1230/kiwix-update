@@ -217,7 +217,7 @@ File matching includes special handling for:
 
 ### Community library
 
-The script reads two Kiwix catalogs: the main library (`opds.library.kiwix.org`) and the community library (`opds.community.library.kiwix.org`). There is no setting to turn either on or off. Only books already in your ZIM directory are updated; nothing new is downloaded. If you have no community books, the main differences are one small extra request per catalog fetch and a few extra log lines; a main-library title you have can still be taken over by a community book if the main library withdraws it (see the trust rules below). Books matched to the community library are marked `[community]` in the Details column of the analysis table (whatever their status), and community updates are marked in the "Updating …" log line.
+The script reads two Kiwix catalogs: the main library (`opds.library.kiwix.org`) and the community library (`opds.community.library.kiwix.org`). There is no setting to turn either on or off. Only books already in your ZIM directory are updated; nothing new is downloaded. If you have no community books, the main differences are one small extra request per catalog fetch and a few extra log lines; a local ZIM the main library doesn't list (a withdrawn title, or one you built yourself) can still be taken over by a community book with the same name (see the trust rules below). Books matched to the community library are marked `[community]` in the Details column of the analysis table (whether or not an update is needed), and community updates are marked in the "Updating …" log line.
 
 **Assumptions**
 - Community books are served from the same Kiwix download servers as main ones, under `/zim/community/`, and carry the same SHA-256 checksums. The script relies on that path to label a book as community, and ignores any community catalog entry that points anywhere else.
@@ -227,9 +227,8 @@ The script reads two Kiwix catalogs: the main library (`opds.library.kiwix.org`)
 **Limitations and trust rules**
 - **The main library wins.** If both catalogs list a book with the same name, the main library's copy is used, even when the community copy is newer. A book promoted from the community to the main library switches to the main copy at its next update. When the catalog is refreshed, the run log lists every title found in both libraries at INFO ("N title(s) in both libraries; using the main library's copy: …"), whether or not you have it.
 - **Renamed and Wiktionary titles are main-library only.** Titles the script follows through a rename (for example TED-Ed, wikiHow, renamed Stack Exchange sites) and Wiktionary titles (which can fall back to the text-only edition) are never matched against the community library, not even under the old name.
-- **Withdrawn main titles can be claimed by a community book.** The script does not record which library a local file came from. If the main library stops listing a title you have, and the community library lists a book with exactly the same name, that community book becomes its update source and replaces your copy (after the usual SHA-256 check). Check the `[community]` label before confirming an update if this matters to you.
+- **Any local ZIM the main library doesn't list can be claimed by a community book.** The script does not record where a local file came from. If the main library doesn't list a title you have (because it was withdrawn, because it was renamed and the rename isn't in the script's table, or because you built the ZIM yourself), and the community library lists a book with the same name and a newer version, that community book becomes its update source and replaces your copy (after the usual SHA-256 check). Check the `[community]` label before confirming an update if this matters to you; `-y` and `-b` runs install such updates without asking.
 - **The community catalog is optional.** If it can't be fetched or fails a check, the run logs one warning and carries on with the main library only; community books are not checked that run. The "match nothing in the Kiwix catalog" warning at the end of the analysis then says the community library was unavailable.
-- The catalog is cached for an hour. A run within an hour of a community outage reuses the main-only cache: community books are skipped, and the "match nothing" warning does not mention the outage.
 - An empty community catalog is treated as genuinely empty, not as an outage; the run log says so at INFO.
 - Community catalog entries with an unexpected file name or download location are ignored, and the run log gives their count at INFO.
 - The community catalog fetch is limited to 20 seconds and 2 MiB.
@@ -314,7 +313,7 @@ On unstable connections, reduce parallel connections (`-p:2`) and/or cap bandwid
 Pre-flight space checking refuses a download that cannot fit (bytes already on disk in a resumable partial count as done). Partials also hold space until they finish, are pruned (see Resuming Interrupted Downloads), or `clean` discards them; a partial of a version the catalog has since replaced can never resume, so when space is short such partials are discarded automatically before the space check refuses. Ensure adequate free space for largest expected files (Wikipedia collections can exceed 100GB).
 
 **"Community catalog … — community books not checked this run":**
-The community library's catalog could not be fetched or failed a check (the message says which). The run carried on with the main library only, so books from the community library were not checked this time. They are checked again at the next catalog refresh (the catalog is cached for an hour, so a run within that hour still skips them). Nothing needs to be done unless it keeps happening. See [Community library](#community-library).
+The community library's catalog could not be fetched or failed a check (the message says which). The run carried on with the main library only, so books from the community library were not checked this time. They are checked again on the next run. Nothing needs to be done unless it keeps happening. See [Community library](#community-library).
 
 **"N local ZIM(s) match nothing in the Kiwix catalog":**
 Neither catalog lists these files any more: the title was renamed or withdrawn upstream, so it will not be updated. A rename can be followed by adding it to the script's rename table. If the message ends with "(community library unavailable this run — some of these may be community books)", some of these may simply be community books that could not be checked this time.
@@ -379,7 +378,7 @@ Failures still show up in the exit code even though output is discarded.
 ├── .kiwix_update_criteria       # Update criteria passed to a -b run
 ├── .kiwix_run.lock              # Run lock (one run at a time)
 ├── .kiwix_was_running           # Root mode: kiwix-serve was stopped by this run (restart marker)
-├── .kiwix_library_cache         # Cached catalog data (main + community; refetched by a run once it is an hour old)
+├── .kiwix_library_cache         # Cached catalog data (main + community; rebuilt at the start of each run)
 └── .kiwix_library_cache.*       # Transient temp files while the catalogs are fetched (removed by the run or by clean)
 ```
 
